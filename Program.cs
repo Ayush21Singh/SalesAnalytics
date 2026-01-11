@@ -9,13 +9,19 @@ using Serilog;
 
 var builder = WebApplication.CreateBuilder(args);
 
+#region Logging
+
 Log.Logger = new LoggerConfiguration()
     .ReadFrom.Configuration(builder.Configuration)
     .WriteTo.Console()
     .WriteTo.File("Logs/app-.log", rollingInterval: RollingInterval.Day)
     .CreateLogger();
 
-builder.Host.UseSerilog();
+builder.Host.UseSerilog();  
+
+#endregion
+
+#region Caching (Redis / In-Memory Toggle)
 
 var redisEnabled = builder.Configuration.GetValue<bool>("Redis:Enabled");
 
@@ -33,6 +39,10 @@ else
 {
     builder.Services.AddDistributedMemoryCache();
 }
+
+#endregion
+
+#region Controllers & Validation
 
 builder.Services.AddControllers()
     .ConfigureApiBehaviorOptions(options =>
@@ -55,28 +65,46 @@ builder.Services.AddControllers()
         };
     });
 
+#endregion
+
+#region Swagger
+
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-builder.Services.AddMemoryCache();
+#endregion
 
-
+#region Database & Application Services
 
 builder.Services.AddScoped<MySqlConnection>(_ =>
-    new MySqlConnection(builder.Configuration.GetConnectionString("MySql"))
+    new MySqlConnection(
+        builder.Configuration.GetConnectionString("MySql"))
 );
+
 builder.Services.AddScoped<CsvBatchInserter>();
 builder.Services.AddScoped<DataRefreshLogRepository>();
 builder.Services.AddScoped<CsvDataLoaderService>();
 builder.Services.AddScoped<RevenueRepository>();
 builder.Services.AddScoped<RevenueService>();
 builder.Services.AddScoped<CacheInvalidationService>();
+
+#endregion
+
+#region Background Jobs
+
 builder.Services.AddHostedService<DataRefreshBackgroundService>();
 
+#endregion
+
+#region Health Checks
 
 builder.Services.AddHealthChecks();
 
+#endregion
+
 var app = builder.Build();
+
+#region Middleware Pipeline
 
 if (app.Environment.IsDevelopment())
 {
@@ -88,16 +116,13 @@ app.UseSerilogRequestLogging();
 
 app.UseMiddleware<GlobalExceptionMiddleware>();
 
-
 app.UseHttpsRedirection();
 
 app.UseAuthorization();
 
-
 app.MapControllers();
-
 app.MapHealthChecks("/health");
 
-
+#endregion
 
 app.Run();
