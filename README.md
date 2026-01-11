@@ -59,19 +59,94 @@ Centralized global exception middleware
 
 ## 🏗️ Architecture Overview
 
-CSV File
-↓
-CsvDataLoaderService
-↓
-CsvBatchInserter (Transactional)
-↓
-MySQL (Normalized Tables)
-↓
-RevenueRepository (SQL Aggregations)
-↓
-RevenueService (Caching Layer)
-↓
-REST APIs
+This application follows a layered, production-oriented backend architecture designed for scalability, maintainability, and performance.
+
+🔹 **High-Level Architecture**
+
+    ┌────────────────────┐
+    │    Client / User   │
+    │ (Swagger/Postman)  │
+    └─────────┬──────────┘
+              │ HTTP
+              ▼
+    ┌──────────────────────────┐
+    │      API Layer           │
+    │  (Controllers)           │
+    │                          │
+    │ - DataRefreshController  │
+    │ - RevenueController      │
+    └─────────┬────────────────┘
+              │
+              ▼
+    ┌──────────────────────────┐
+    │    Service Layer         │
+    │                          │
+    │ - CsvDataLoaderService   │
+    │ - RevenueService         │
+    │ - CacheInvalidationSvc   │
+    └─────────┬────────────────┘
+              │
+              ▼
+    ┌──────────────────────────┐
+    │   Data Access Layer      │
+    │   (Repositories)         │
+    │                          │
+    │ - CsvBatchInserter       │
+    │ - RevenueRepository     │
+    │ - DataRefreshLogRepo     │
+    └─────────┬────────────────┘
+              │
+              ▼
+    ┌──────────────────────────┐
+    │        MySQL DB          │
+    │                          │
+    │ customers / products     │
+    │ orders / order_items     │
+    │ data_refresh_logs        │
+    └──────────────────────────┘
+
+
+🔹 **Background Processing**
+
+    ┌──────────────────────────┐
+    │ Background Hosted Service│
+    │ (DataRefreshBackground)  │
+    └─────────┬────────────────┘
+              │
+              ▼
+    ┌──────────────────────────┐
+    │ CsvDataLoaderService     │
+    │ (same logic as API)      │
+    └──────────────────────────┘
+
+
+🔹 **CSV Ingestion Flow**
+
+      CSV File (Large)
+         ↓ (Streaming)
+      CsvHelper Reader
+         ↓
+      Batch Accumulator (N records)
+         ↓
+      Transaction (BEGIN)
+         ├─ Insert Customers (idempotent)
+         ├─ Insert Products (idempotent)
+         ├─ Insert Orders
+         └─ Insert Order Items
+      Transaction (COMMIT)
+         ↓
+      Repeat until EOF
+
+
+🔹 **Caching Architecture**
+
+    Revenue API
+       ↓
+    Cache Lookup (IDistributedCache)
+       ├─ HIT  → Return cached result
+       └─ MISS → Query DB → Cache result
+
+
 
 
 ---
@@ -90,6 +165,12 @@ REST APIs
 - Foreign key relationships
 - Indexed columns for analytics
 - Idempotent inserts using unique keys
+- Clear separation of concerns across layers
+- Single responsibility per service/component
+- Stateless REST APIs
+- Configuration-driven behavior
+- Fail-safe, transactional batch processing
+- Production-ready logging and monitoring
 
 ---
 
@@ -114,6 +195,75 @@ REST APIs
 - (Optional) Redis
 
 ---
+##🔌 **API Documentation**
+
+   1- **GET /health**
+        - Use Case
+        
+      Monitoring
+      
+      Readiness / liveness probes
+      
+      Verifying deployment success
+
+2- **Data Refresh AP**I (CSV Ingestion)
+
+        - Purpose
+    
+      Triggers ingestion of the configured CSV file into the database.
+      
+      Streams CSV file
+      
+      Inserts data in batches
+      
+      Uses transactions
+      
+      Logs refresh status
+      
+      Invalidates cache on success
+    
+      - Endpoint
+            POST /api/data/refresh  
+    
+      - Use Case
+    
+          Initial data load
+          
+          Manual re-sync
+          
+          On-demand refresh for analytics
+
+3- **Total Revenue API**
+
+     -  Purpose
+    
+        Calculates total revenue for a given date range.
+        
+      - Endpoint
+          GET /api/v1/revenue
+        
+      - Sample Request
+          GET /api/v1/revenue?startDate=2024-01-01&endDate=2024-12-31
+        
+     -  Use Case
+    
+          Financial reporting
+          
+          Business analytics
+          
+          Dashboard aggregation
+
+  4. **Revenue by Category API**
+     
+         - Purpose
+    
+              Returns revenue grouped by product category within a date range.
+    
+         - Endpoint
+                GET /api/v1/revenue/by-category
+          - Sample Request
+                GET /api/v1/revenue/by-category?startDate=2024-01-01&endDate=2024-12-31
+
 
 ## ▶️ How to Run the Project
 
@@ -133,6 +283,66 @@ cd sales-analytics-backend
   "BatchSize": 100
 }
 
+CREATE DATABASE lumel;
+USE lumel;
+
+CREATE TABLE customers (
+    customer_id VARCHAR(50) PRIMARY KEY,
+    name VARCHAR(255),
+    email VARCHAR(255),
+    address TEXT,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE products (
+    product_id VARCHAR(50) PRIMARY KEY,
+    product_name VARCHAR(255),
+    category VARCHAR(100),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE orders (
+    order_id VARCHAR(50) PRIMARY KEY,
+    customer_id VARCHAR(50),
+    order_date DATE,
+    region VARCHAR(100),
+    payment_method VARCHAR(50),
+    shipping_cost DECIMAL(10,2),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_orders_customer
+        FOREIGN KEY (customer_id)
+        REFERENCES customers(customer_id)
+);
+
+CREATE TABLE order_items (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    order_id VARCHAR(50),
+    product_id VARCHAR(50),
+    quantity INT,
+    unit_price DECIMAL(10,2),
+    discount DECIMAL(5,2),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_items_order
+        FOREIGN KEY (order_id)
+        REFERENCES orders(order_id),
+    CONSTRAINT fk_items_product
+        FOREIGN KEY (product_id)
+        REFERENCES products(product_id)
+);
+
+CREATE TABLE data_refresh_logs (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    status VARCHAR(50),
+    records_processed INT,
+    error_message TEXT,
+    started_at TIMESTAMP,
+    completed_at TIMESTAMP
+);
+
+CREATE INDEX idx_orders_date ON orders(order_date);
+CREATE INDEX idx_products_category ON products(category);
+CREATE INDEX idx_orders_region ON orders(region);
+
 4️⃣ Run the Application
 dotnet run
 
@@ -142,4 +352,4 @@ GET /health
 🔄 Data Refresh
 POST /api/data/refresh
 
-
+###
